@@ -1,0 +1,157 @@
+import argparse
+import csv
+import random
+from pathlib import Path
+
+import numpy as np
+import torch
+from PIL import Image
+from torch.nn import functional as F
+from torch.utils.data import DataLoader, Dataset
+
+from dataset import CLASSES, DEFAULT_MANIFEST, pixel_box, read_dataset
+from network import BreastUltrasoundNet, DEFAULT_CONFIDENCE, DEFAULT_THRESHOLD, DETECTION_SIZE, pick_device, prepare_image
+
+
+class UltrasoundDataset(Dataset):
+    def __init__(self, examples):
+        self.examples = examples
+
+    def __len__(self):
+        return len(self.examples)
+
+    def __getitem__(self, index):
+        row = self.examples[index]
+        with Image.open(row.image) as opened:
+            image = opened.convert("RGB")
+        pixels, geometry = prepare_image(image)
+        box = geometry.to_network(pixel_box(row.box, *image.size))
+        return pixels, torch.tensor(geometry.bounds, dtype=torch.float32), torch.tensor(box), CLASSES[row.label]
+
+
+def iou(boxes, targets):
+    extent = (torch.minimum(boxes[:, 2:], targets[:, 2:]) - torch.maximum(boxes[:, :2], targets[:, :2])).clamp_min(0)
+    intersection = extent.prod(dim=1)
+    total = (boxes[:, 2:] - boxes[:, :2]).prod(dim=1) + (targets[:, 2:] - targets[:, :2]).prod(dim=1)
+    return intersection / (total - intersection).clamp_min(1e-8)
+
+
+def detection_target(images, targets):
+    sides = targets[:, 2:] - targets[:, :2]
+    center = targets[:, :2] + sides / 2
+    return {
+        "img": images,
+        "batch_idx": torch.arange(len(images), device=images.device),
+        "cls": torch.zeros((len(images), 1), device=images.device),
+        "bboxes": torch.cat((center, sides), dim=1) / DETECTION_SIZE,
+    }
+
+
+@torch.no_grad()
+def validate(model, loader, device):
+    model.eval()
+    localized = correct = 0
+    for images, bounds, targets, labels in loader:
+        images, bounds, targets, labels = (tensor.to(device) for tensor in (images, bounds, targets, labels))
+        boxes, scores, logits, _ = model(images, bounds)
+        matched = (scores >= DEFAULT_CONFIDENCE) & (iou(boxes, targets) >= 0.5)
+        predicted = logits.softmax(dim=1)[:, CLASSES["malignant"]] >= DEFAULT_THRESHOLD
+        localized += matched.sum().item()
+        correct += (matched & (predicted == labels)).sum().item()
+    return localized / len(loader.dataset), correct / len(loader.dataset)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Jointly fine-tune YOLO26n and ConvNeXt through predicted ROIs.")
+    parser.add_argument("--data", type=Path, required=True)
+    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    parser.add_argument("--detector-init", type=Path, required=True)
+    parser.add_argument("--classifier-init", type=Path, required=True, help="Trusted local ConvNeXt training checkpoint")
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--batch", type=int, default=6)
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--seed", type=int, default=2026)
+    args = parser.parse_args()
+    if args.epochs < 1 or args.batch < 1:
+        parser.error("--epochs and --batch must be positive")
+
+    device = pick_device(args.device)
+    amp = device.type == "cuda"
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if device.type == "cpu":
+        torch.set_num_threads(min(4, torch.get_num_threads()))
+
+    rows = read_dataset(args.data, args.manifest)
+    train = [row for row in rows if row.split == "train"]
+    valid = [row for row in rows if row.split == "validation"]
+    config = {"batch_size": args.batch, "pin_memory": amp}
+    train_loader = DataLoader(UltrasoundDataset(train), shuffle=True, **config)
+    val_loader = DataLoader(UltrasoundDataset(valid), **config)
+    model = BreastUltrasoundNet.initialize(args.detector_init, args.classifier_init, args.epochs).to(device)
+    optimizer = torch.optim.AdamW([
+        {"params": model.detector.parameters(), "lr": 1e-5},
+        {"params": model.classifier.parameters(), "lr": 2e-5},
+    ], weight_decay=1e-4)
+    scaler = torch.amp.GradScaler("cuda", enabled=amp)
+    frequency = np.bincount([CLASSES[row.label] for row in train], minlength=2)
+    class_weights = torch.tensor(len(train) / (2 * frequency), dtype=torch.float32, device=device)
+    args.output.mkdir(parents=True, exist_ok=False)
+    best = (-1.0, -1.0)
+    checked_gradient = False
+
+    with (args.output / "joint_training.csv").open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["epoch", "train_detection_loss", "train_classification_loss",
+                         "validation_localization_recall", "validation_end_to_end_rate"])
+        for epoch in range(1, args.epochs + 1):
+            model.train()
+            detect_total = class_total = 0.0
+            for images, bounds, targets, labels in train_loader:
+                images, bounds, targets, labels = (tensor.to(device) for tensor in (images, bounds, targets, labels))
+                optimizer.zero_grad(set_to_none=True)
+                with torch.autocast(device_type=device.type, enabled=amp):
+                    boxes, _, logits, raw = model(images, bounds)
+                    detect_loss, _ = model.detector.loss(detection_target(images, targets), raw)
+                    detect_loss = detect_loss.sum() / len(images)
+                    usable = (iou(boxes.detach(), targets) >= 0.5).float()
+                    per_image = F.cross_entropy(logits, labels, weight=class_weights, reduction="none")
+                    classification_loss = (per_image * usable).sum() / usable.sum().clamp_min(1)
+                    loss = detect_loss + classification_loss
+
+                if not checked_gradient and usable.any():
+                    backbone_weight = next(model.detector.parameters())
+                    gradient, = torch.autograd.grad(classification_loss, backbone_weight, retain_graph=True)
+                    norm = gradient.float().norm().item()
+                    if not np.isfinite(norm) or norm <= 0:
+                        raise RuntimeError("Classification loss did not reach the YOLO backbone")
+                    (args.output / "gradient_check.txt").write_text(
+                        f"Classification-only gradient norm at first YOLO backbone weight: {norm:.9g}\n",
+                        encoding="utf-8",
+                    )
+                    checked_gradient = True
+                    print(f"Classification-only gradient reached the YOLO backbone: {norm:.6g}", flush=True)
+
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+                detect_total += detect_loss.item() * len(images)
+                class_total += classification_loss.item() * len(images)
+
+            if not checked_gradient:
+                raise RuntimeError("First epoch had no matched ROI to verify coupled training")
+            recall, accuracy = validate(model, val_loader, device)
+            log = (epoch, detect_total / len(train), class_total / len(train), recall, accuracy)
+            writer.writerow(log)
+            handle.flush()
+            print(f"Epoch {epoch}/{args.epochs}: detect={log[1]:.4f}, classify={log[2]:.4f}, "
+                  f"val recall={recall:.4f}, val end-to-end={accuracy:.4f}", flush=True)
+            if (accuracy, recall) > best:
+                best = (accuracy, recall)
+                model.save(args.output / "breast_ultrasound_e2e.pt", epoch)
+
+
+if __name__ == "__main__":
+    main()
