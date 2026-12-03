@@ -49,16 +49,4 @@ $python = '.\.venv\Scripts\python.exe'
 & $python .\evaluate.py --data $data --device cuda:0 --weights .\runs\joint\breast_ultrasound_e2e.pt --output .\runs\test
 ~~~
 
-## 测试结果
-
-[完整指标](results/test/metrics.json) · [逐图预测](results/test/test_predictions.csv) · [联合训练记录](results/joint_training.csv)
-
-| 指标 | 结果 |
-| --- | ---: |
-| 正确定位（IoU ≥ 0.50） | 62/64（96.9%） |
-| 端到端正确（定位和良恶性均正确） | 59/64（92.2%） |
-| 正确定位样本中的分类准确率 | 59/62（95.2%） |
-| 正确定位样本中的分类 ROC AUC | 0.990 |
-
-当预测框与标注框的 IoU ≥ 0.50 且良恶性判断正确时，该图记为端到端成功。定位失败也计入总样本分母。测试集包含 50 张良性和 14 张恶性影像，采用图像级划分。数据清单没有患者 ID，因此无法验证患者级隔离，目前也没有外部测试集。
 
